@@ -34,6 +34,8 @@ import {
 } from './univer-sync'
 import { installEditorScrollFollow } from './editor-scroll-follow'
 import { installGridGrowth } from './grid-growth'
+// Excel's scrollbar rail; patched at import, before the first sheet renders
+import './scrollbar-track'
 import { installCanvasResize } from './canvas-resize'
 import {
   pollUntilReady,

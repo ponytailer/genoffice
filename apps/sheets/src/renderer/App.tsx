@@ -34,6 +34,7 @@ import {
 } from './univer-sync'
 import { installEditorScrollFollow } from './editor-scroll-follow'
 import { installGridGrowth } from './grid-growth'
+import { installVirtualScrollbar } from './virtual-scrollbar'
 // Excel's scrollbar rail; patched at import, before the first sheet renders
 import './scrollbar-track'
 import { installCanvasResize } from './canvas-resize'
@@ -2324,6 +2325,8 @@ export function App({
     // the grid is sized to the data, so a blank sheet stops scrolling a few
     // columns past its last cell; this extends it ahead of the viewport
     const gridGrowthDispose = installGridGrowth(runtime)
+    // Excel's scroll thumbs: sized by the used range and the view, not the sheet
+    const virtualScrollbarDispose = installVirtualScrollbar(runtime)
     // the canvas follows its host even while the page is too busy for Univer's
     // idle-time resize
     const canvasResizeDispose = installCanvasResize(runtime)
@@ -3924,6 +3927,7 @@ export function App({
       undoRedoSub.unsubscribe()
       findRevealDispose()
       gridGrowthDispose()
+      virtualScrollbarDispose()
       canvasResizeDispose()
       editorScrollFollow.dispose()
       wrapMeasureDisposable.dispose()

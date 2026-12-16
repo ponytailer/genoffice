@@ -5,7 +5,7 @@ import { LAZY_MEDIA_PLACEHOLDER_BYTES, lazyMediaHashOf, lazyMediaUrl } from './l
 import { parseCustGeom } from '@genoffice/pptx-engine/custgeom'
 import { parseChartPartXml } from './chart'
 import { findInkRuns, stripInkRuns } from './ink'
-import { isMetafileMime, metafileToDataUrl } from './metafile'
+import { isMetafileMime, MAX_METAFILE_RASTER_PX, metafileToDataUrl } from './metafile'
 import { isTiffMime, tiffToDataUrlAsync } from './tiff'
 import { ommlEndsWithBreak, ommlFragmentsOf, ommlToLatex, ommlToMathML } from './math'
 import { splitXmlChildren } from './generate'
@@ -2971,8 +2971,13 @@ function extractTextboxes(
     shape: XNode,
     groupFill?: string,
     nested?: boolean,
-    grouped?: boolean,
+    ctm?: GroupCtm | null,
   ): TextboxDisplay | null => {
+    // a grouped shape's xfrm lives in the group's child space (chOff/chExt):
+    // sizes are measured in drawing EMU, before any rounding to px
+    const grouped = !!ctm
+    const scaleX = ctm?.sx ?? 1
+    const scaleY = ctm?.sy ?? 1
     const contents: XNode[] = []
     collectNodes(childrenOf(shape), 'w:txbxContent', contents)
     // only top-level contents of a top-level shape consume a save-path
@@ -3004,7 +3009,7 @@ function extractTextboxes(
     const custGeomNode = spPr ? findChild(spPr, 'a:custGeom') : undefined
     if (contents.length === 0) {
       if (prstOf && LINE_PRSTS.has(prstOf)) {
-        if (hasLineShapes) return lineBoxOf(shape, ctx.themeColors)
+        if (hasLineShapes) return lineBoxOf(shape, ctx.themeColors, ctm)
         if (!opts?.shapes) return null
         // anchored gallery connector: a real vertical extent, flips, or arrow
         // ends mark a drawn connector; plain near-flat lines stay on the
@@ -3018,8 +3023,8 @@ function extractTextboxes(
           const type = attrsOf(findChild(ln ?? {}, name) ?? {})['type']
           return !!type && type !== 'none'
         })
-        return (Number.isFinite(cy) && cy > 130000) || flipped || arrowed
-          ? lineBoxOf(shape, ctx.themeColors)
+        return (Number.isFinite(cy) && cy * scaleY > 130000) || flipped || arrowed
+          ? lineBoxOf(shape, ctx.themeColors, ctm)
           : null
       }
       if (hasLineShapes && !opts?.shapes) return null
@@ -3035,7 +3040,7 @@ function extractTextboxes(
         // and nothing else would paint it (the decorative-rule path only
         // takes a lone drawing paragraph)
         const filledSibling = (grouped || multiDrawing) && !!findChild(spPr ?? {}, 'a:solidFill')
-        if (!filledSibling && (!Number.isFinite(cy) || cy <= 130000)) return null
+        if (!filledSibling && (!Number.isFinite(cy) || cy * scaleY <= 130000)) return null
       }
     }
     const box: TextboxDisplay = { paras: [] }
@@ -3117,14 +3122,14 @@ function extractTextboxes(
       if (Number.isFinite(rot) && rot !== 0) box.rotDeg = Math.round(rot / 60000)
       const ext = findChild(xfrm ?? {}, 'a:ext')
       const cx = ext ? parseInt(attrsOf(ext)['cx'] ?? '', 10) : NaN
-      if (Number.isFinite(cx) && cx > 0) box.widthPx = Math.round(cx / EMU_PER_PX)
+      if (Number.isFinite(cx) && cx > 0) box.widthPx = Math.round((cx * scaleX) / EMU_PER_PX)
       // Word clips overflowing text unless the shape auto-fits its content;
       // carrying the fixed height keeps tall sparse boxes from exploding layout
       const bodyPrNode = findChild(shape, 'wps:bodyPr')
       const autoFit = bodyPrNode ? !!findChild(bodyPrNode, 'a:spAutoFit') : false
       const cy = ext ? parseInt(attrsOf(ext)['cy'] ?? '', 10) : NaN
       if (!autoFit && Number.isFinite(cy) && cy > 0) {
-        box.heightPx = Math.round(cy / EMU_PER_PX)
+        box.heightPx = Math.round((cy * scaleY) / EMU_PER_PX)
         box.minHeightPx = box.heightPx
       }
     }
@@ -3480,7 +3485,7 @@ function extractTextboxes(
       nested?: boolean,
     ): void => {
       wspCount++
-      const box = buildWpsBox(shape, groupFill, nested, ctm !== null)
+      const box = buildWpsBox(shape, groupFill, nested, ctm)
       if (!box) return
       if (ctm) {
         const xfrm = findChild(findChild(shape, 'wps:spPr') ?? {}, 'a:xfrm')
@@ -3489,11 +3494,6 @@ function extractTextboxes(
         const y = parseInt(off['y'] ?? '', 10)
         if (Number.isFinite(x)) box.offsetXEmu = Math.round(ctm.tx + x * ctm.sx)
         if (Number.isFinite(y)) box.offsetYEmu = Math.round(ctm.ty + y * ctm.sy)
-        if (ctm.sx !== 1 && box.widthPx) box.widthPx = Math.round(box.widthPx * ctm.sx)
-        if (ctm.sy !== 1) {
-          if (box.heightPx) box.heightPx = Math.round(box.heightPx * ctm.sy)
-          if (box.minHeightPx) box.minHeightPx = Math.round(box.minHeightPx * ctm.sy)
-        }
         // grouped shapes place absolutely at their mapped offset like Word
         box.floating = true
         if (inlineExtentPx > 0) box.inlineExtentPx = inlineExtentPx
@@ -4878,6 +4878,7 @@ function extractRuns(
         pushRun({ ...(base ?? {}), text: control.glyph, sdtCheckboxXml: control.sdtPrXml }, rev)
       } else if (
         name === 'w:smartTag' ||
+        name === 'w:customXml' ||
         name === 'w:sdt' ||
         name === 'w:sdtContent' ||
         name === 'w:dir' ||
@@ -6316,9 +6317,19 @@ function extractCell(
       : undefined
     const emptyFont = markSized ? emptyParaMarkFont(p, pPr, ctx.themeFonts, spaceOnly) : undefined
     const markSz = cellRef ? markSizeOf(eff, pPr) : undefined
+    // bookmark anchors opening in the cell paragraph (REF/TOC targets): carried
+    // on the model like the body paragraphs' names so a cell rebuild re-emits
+    // them instead of silently dropping the anchor its REF fields point at
+    const cellBookmarkNames = hasDeepChild(p, new Set(['w:bookmarkStart']))
+      ? bookmarkNamesOf(serializeXNode(p))
+      : { bookmarks: undefined, hiddenBookmarks: undefined }
     richParas.push({
       ...format,
       ...(cellStyleId ? { styleId: cellStyleId } : {}),
+      ...(cellBookmarkNames.bookmarks ? { bookmarks: cellBookmarkNames.bookmarks } : {}),
+      ...(cellBookmarkNames.hiddenBookmarks
+        ? { hiddenBookmarks: cellBookmarkNames.hiddenBookmarks }
+        : {}),
       ...(emptySz ? { emptyRunSizeHalfPoints: emptySz } : {}),
       ...(emptyFont ? { emptyRunFontFamily: emptyFont } : {}),
       ...(markSz ? { markSizeHalfPoints: markSz } : {}),
@@ -8789,7 +8800,10 @@ async function readMediaPartDataUrl(zip: JSZip, partPath: string): Promise<strin
   if (!file) return null
   const mime = await imagePartMime(zip, partPath)
   if (!mime) return null
-  if (isMetafileMime(mime)) return metafileToDataUrl(await file.async('arraybuffer'), mime)
+  if (isMetafileMime(mime))
+    return metafileToDataUrl(await file.async('arraybuffer'), mime, {
+      maxSidePx: MAX_METAFILE_RASTER_PX,
+    })
   if (isTiffMime(mime)) return tiffToDataUrlAsync(await file.async('arraybuffer'))
   return mediaPartSrc(zip, file, partPath, mime)
 }
@@ -9232,7 +9246,10 @@ async function extractDiagramDrawing(
     if (!f) return null
     const mime = await imagePartMime(ctx.zip, path)
     if (!mime) return null
-    if (isMetafileMime(mime)) return metafileToDataUrl(await f.async('arraybuffer'), mime)
+    if (isMetafileMime(mime))
+      return metafileToDataUrl(await f.async('arraybuffer'), mime, {
+        maxSidePx: MAX_METAFILE_RASTER_PX,
+      })
     return mediaPartSrc(ctx.zip, f, path, mime)
   }
   const sps: XNode[] = []
@@ -9349,7 +9366,9 @@ async function oleDisplay(
   if (file && path) {
     const mime = await imagePartMime(ctx.zip, path)
     if (isMetafileMime(mime)) {
-      const converted = await metafileToDataUrl(await file.async('arraybuffer'), mime)
+      const converted = await metafileToDataUrl(await file.async('arraybuffer'), mime, {
+        maxSidePx: MAX_METAFILE_RASTER_PX,
+      })
       if (converted) out.imageDataUrl = converted
     } else if (mime) {
       out.imageDataUrl = await mediaPartSrc(ctx.zip, file, path, mime)

@@ -33,6 +33,7 @@ interface FakeWebContents {
   reload: ReturnType<typeof vi.fn>
   focus: ReturnType<typeof vi.fn>
   isDestroyed: ReturnType<typeof vi.fn>
+  isCrashed: ReturnType<typeof vi.fn>
   listeners: Map<string, () => void>
 }
 
@@ -58,6 +59,7 @@ function makeFakeView(): FakeView {
       reload: vi.fn(),
       focus: vi.fn(),
       isDestroyed: vi.fn(() => false),
+      isCrashed: vi.fn(() => false),
     },
     setVisible: vi.fn(),
     setBounds: vi.fn(),
@@ -82,6 +84,7 @@ vi.mock('electron', () => ({
       close: () => {},
       reload: () => {},
       isDestroyed: () => false,
+      isCrashed: () => false,
     }
     setBounds = () => {}
     setVisible = () => {}
@@ -205,6 +208,12 @@ let manager: TabManager
 
 function lastCreatedView(factory: ReturnType<typeof vi.fn>): FakeView {
   return factory.mock.results.at(-1)!.value as FakeView
+}
+
+/** fire the view's once('did-finish-load') handlers, as its first page finishing would */
+function finishLoading(view: FakeView): void {
+  for (const [event, handler] of view.webContents.once.mock.calls)
+    if (event === 'did-finish-load') (handler as () => void)()
 }
 
 beforeEach(() => {
@@ -342,6 +351,7 @@ describe('spare sheets view', () => {
       vi.advanceTimersByTime(3000)
       expect(createSheetsView).toHaveBeenCalledTimes(2)
       const spare = lastCreatedView(createSheetsView)
+      finishLoading(spare)
       expect(shellWindow.contentView.addChildView).toHaveBeenCalledWith(spare)
       expect(spare.setVisible).toHaveBeenLastCalledWith(false)
       expect(manager.list()).toHaveLength(2)
@@ -361,6 +371,42 @@ describe('spare sheets view', () => {
       expect(createSheetsView).toHaveBeenCalledTimes(3)
       expect(lastCreatedView(createSheetsView)).not.toBe(spare)
       expect(setActiveSheetsWebContents).toHaveBeenLastCalledWith(spare.webContents)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a loading spare off the window so it cannot take keyboard focus', () => {
+    vi.useFakeTimers()
+    try {
+      manager.openSheetsTab()
+      vi.advanceTimersByTime(3000)
+      const spare = lastCreatedView(createSheetsView)
+      const attached = () =>
+        shellWindow.contentView.addChildView.mock.calls.some(([view]) => view === spare)
+      expect(attached()).toBe(false)
+      finishLoading(spare)
+      expect(attached()).toBe(true)
+      expect(spare.setVisible).toHaveBeenLastCalledWith(false)
+      expect(spare.webContents.focus).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('attaches a spare handed out before its page loaded, once', () => {
+    vi.useFakeTimers()
+    try {
+      manager.openSheetsTab()
+      vi.advanceTimersByTime(3000)
+      const spare = lastCreatedView(createSheetsView)
+      manager.openSheetsTab()
+      expect(shellWindow.contentView.addChildView).toHaveBeenCalledWith(spare)
+      finishLoading(spare)
+      const attaches = shellWindow.contentView.addChildView.mock.calls.filter(
+        ([view]) => view === spare,
+      )
+      expect(attaches).toHaveLength(1)
     } finally {
       vi.useRealTimers()
     }
@@ -414,6 +460,7 @@ describe('spare sheets view', () => {
       vi.advanceTimersByTime(3000)
       expect(createSheetsView).toHaveBeenCalledTimes(2)
       const spare = lastCreatedView(createSheetsView)
+      finishLoading(spare)
       manager.activateTab('home')
       expect(shellWindow.contentView.removeChildView).toHaveBeenCalledWith(spare)
       expect(spare.webContents.close).toHaveBeenCalledTimes(1)
@@ -607,6 +654,35 @@ describe('closing tabs', () => {
     await manager.closeTab(id)
     expect(shellWindow.contentView.removeChildView).toHaveBeenCalledWith(view)
     expect(view.webContents.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes its active, background and spare renderers when the window closes', () => {
+    vi.useFakeTimers()
+    try {
+      manager.openDocsTab('/tmp/report.docx')
+      const docsView = lastCreatedView(createDocsView)
+      manager.openSheetsTab('/tmp/budget.xlsx')
+      const sheetsView = lastCreatedView(createSheetsView)
+      vi.runOnlyPendingTimers()
+      const spare = lastCreatedView(createSheetsView)
+      expect(spare).not.toBe(sheetsView)
+      finishLoading(spare)
+
+      shellWindow.isDestroyed.mockReturnValue(true)
+      const closedListeners = shellWindow.on.mock.calls
+        .filter(([event]) => event === 'closed')
+        .map(([, handler]) => handler as () => void)
+      for (const handler of closedListeners) handler()
+
+      expect(teardownDocsRenderer).toHaveBeenCalledWith(docsView.webContents)
+      for (const view of [docsView, sheetsView, spare]) {
+        expect(view.webContents.close).toHaveBeenCalledTimes(1)
+      }
+      expect(shellWindow.contentView.removeChildView).not.toHaveBeenCalled()
+      expect(manager.openFilePaths()).toEqual(['/tmp/report.docx', '/tmp/budget.xlsx'])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('tears down the docs bookkeeping, then destroys the docs renderer on close', async () => {
@@ -1065,6 +1141,34 @@ describe('tab sleep (background renderers released to free memory)', () => {
     expect(list.find((t) => t.id === a)?.dormant).toBe(true)
     expect(list.find((t) => t.id === b)?.dormant).toBeUndefined()
     expect(list.find((t) => t.id === c)?.active).toBe(true)
+  })
+
+  it('leaves a crashed background tab for recovery without querying its renderer', async () => {
+    const crashed = openDocs('/crashed.docx')
+    const background = openDocs('/background.docx')
+    openDocs('/active.docx')
+    const view = createDocsView.mock.results[0]!.value as FakeView
+    view.webContents.isCrashed.mockReturnValue(true)
+
+    const slept = await manager.sleepIdleTabs({ maxLiveTabs: 1, idleMs: 0 })
+    expect(docsQueryDirty).not.toHaveBeenCalledWith(view.webContents)
+    expect(slept).toEqual([background])
+    expect(view.webContents.close).not.toHaveBeenCalled()
+    expect(manager.list().find((tab) => tab.id === crashed)?.dormant).toBeUndefined()
+  })
+
+  it('leaves a tab for recovery if its renderer crashes during the dirty query', async () => {
+    const background = openDocs('/background.docx')
+    openDocs('/active.docx')
+    const view = createDocsView.mock.results[0]!.value as FakeView
+    docsQueryDirty.mockImplementationOnce(async () => {
+      view.webContents.isCrashed.mockReturnValue(true)
+      return false
+    })
+
+    expect(await manager.sleepTab(background)).toBe(false)
+    expect(view.webContents.close).not.toHaveBeenCalled()
+    expect(manager.list().find((tab) => tab.id === background)?.dormant).toBeUndefined()
   })
 
   it('leaves everything alone while the live count is within the cap', async () => {

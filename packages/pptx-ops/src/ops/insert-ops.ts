@@ -73,6 +73,25 @@ function fillExtFromDataUrl(op: Op, field = 'bytes'): void {
   }
 }
 
+/** New content has no source formatting to inherit: map public spacing
+ * names directly, preserving explicit zero and the supplied run properties. */
+function newParagraphs(paragraphs: Paragraph[]): Paragraph[] {
+  return paragraphs.map((paragraph) => {
+    const { lineSpacingPct, spaceBeforePt, spaceAfterPt, ...model } = paragraph as Paragraph & {
+      lineSpacingPct?: number
+      spaceBeforePt?: number
+      spaceAfterPt?: number
+    }
+    return {
+      ...model,
+      runs: model.runs.map((run) => ({ ...run })),
+      ...(lineSpacingPct != null ? { lineHeight: lineSpacingPct } : {}),
+      ...(spaceBeforePt != null ? { spaceBefore: spaceBeforePt } : {}),
+      ...(spaceAfterPt != null ? { spaceAfter: spaceAfterPt } : {}),
+    }
+  })
+}
+
 // ── addElement (textbox / preset shape / line) ──────────────────────────
 register({
   name: 'addElement',
@@ -108,7 +127,7 @@ register({
       kind: String(op.kind),
       offset: reqRect(op),
       ...(Array.isArray(op.paragraphs) && op.paragraphs.length
-        ? { paragraphs: op.paragraphs as Paragraph[] }
+        ? { paragraphs: newParagraphs(op.paragraphs as Paragraph[]) }
         : {}),
       ...(typeof op.fill === 'string' ? { fillColor: op.fill } : {}),
       ...(op.stroke ? { stroke: op.stroke as NewElementOptions['stroke'] } : {}),
@@ -429,8 +448,15 @@ register({
     if (!Array.isArray(op.items) || op.items.length === 0) {
       throw new GuidedError('op "pasteElements" needs "items": copied element data.')
     }
-    if (typeof op.dx !== 'number' || typeof op.dy !== 'number') {
-      throw new GuidedError('op "pasteElements" needs "dx"/"dy" (EMU offsets).')
+    // dx/dy are added to the pasted a:off attributes verbatim (no clamp in the
+    // engine) — NaN/Infinity would serialize as x="NaN"/x="Infinity"
+    if (
+      typeof op.dx !== 'number' ||
+      typeof op.dy !== 'number' ||
+      !Number.isFinite(op.dx) ||
+      !Number.isFinite(op.dy)
+    ) {
+      throw new GuidedError('op "pasteElements" needs "dx"/"dy": finite EMU offsets.')
     }
   },
   apply(op, ctx): OpRecord {

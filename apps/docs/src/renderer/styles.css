@@ -5438,6 +5438,22 @@ th[data-rev-fmt] {
   z-index: 1;
 }
 
+/* in-cell gap of a split nested-table row that starts above the page turn
+   (the cell resumes a line early): see-through over that lift beside its own
+   column, where the other cells still show their last lines; paper in its own
+   column (its highlight must not show through) and below the lift */
+.page-gap-nested.page-gap-cell {
+  --gap-paper: var(--page-bg, var(--docs-paper));
+  background:
+    linear-gradient(var(--gap-paper), var(--gap-paper)) var(--gap-own-l, 0px) 0 /
+      calc(100% - var(--gap-own-l, 0px) - var(--gap-own-r, 0px)) var(--gap-lift, 0px) no-repeat,
+    linear-gradient(
+      to bottom,
+      transparent 0 var(--gap-lift, 0px),
+      var(--gap-paper) var(--gap-lift, 0px)
+    );
+}
+
 /* In-table gap at a row boundary. A real spanning cell isolates collapsed
    borders/backgrounds from the page gutter; the inner fill paints paper /
    canvas / paper bands without inheriting table-cell decoration. */
@@ -7884,10 +7900,11 @@ body.docs-run-pic-dragging .doc-run-pic-frame {
   clear: both;
 }
 
-/* a column break ending a paragraph is one line in Word (the mark opens the
-   next column); the trailing-break phantom after it would add a second */
+/* Keep the trailing break as the browser's caret anchor: hiding it sends
+   native typing before the column break. It must not add another line. */
 .doc-page br.doc-col-br + br.ProseMirror-trailingBreak {
-  display: none;
+  font-size: 0;
+  line-height: 0;
 }
 
 /* a column break leading a paragraph with text (.doc-lead-col-br) has no
@@ -12439,12 +12456,22 @@ body.docs-crop-active
 /* ---- print / export PDF: only the document itself ---- */
 
 @media print {
+  /* paper-white behind the page boxes, and the light scheme: an A4 sheet is
+   * 841.92pt tall, so its last device row is only partly covered by the page
+   * box, and `none` let the canvas behind it show through — Chromium's
+   * dark-scheme color when the app theme was dark (#2837) */
+  html {
+    /* !important: the theme rules ([data-theme='dark'] and the system-mode
+     * :root fallback) are more specific than this @media print selector and
+     * would keep the scheme dark in print; the pin must beat them (#2837) */
+    color-scheme: light !important;
+  }
   html,
   body,
   #root {
     height: auto !important;
     overflow: visible !important;
-    background: none !important;
+    background: var(--docs-paper) !important;
   }
 
   .ribbon,
@@ -12705,8 +12732,17 @@ body.docs-crop-active
 }
 
 .read-mode .editor-scroll {
-  background: var(--docs-pv-canvas);
+  background: var(--canvas);
   padding-top: 44px;
+}
+
+/* The crop marks are print furniture: an L at each text-boundary corner, drawn
+   against the page gaps' margins. A reading view has no paper to trim, and the
+   read-mode scroll offset leaves the marks sitting away from the text. */
+.read-mode .page-gap-paper::after,
+.read-mode .page-wrap:not(.paper-mixed)::before,
+.read-mode .page-wrap:not(.paper-mixed)::after {
+  content: none;
 }
 
 .read-exit {

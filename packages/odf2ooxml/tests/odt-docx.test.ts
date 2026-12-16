@@ -1,4 +1,4 @@
-import JSZip from 'jszip'
+﻿import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { convertOdtToDocx, OdfConvertError } from '../src/index'
 
@@ -12,7 +12,7 @@ const NAMESPACES =
   ' xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"' +
   ' xmlns:xlink="http://www.w3.org/1999/xlink"'
 
-/** 1×1 red PNG */
+/** 1Ã—1 red PNG */
 const PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
 
@@ -79,6 +79,24 @@ describe('convertOdtToDocx', () => {
     expect(rels).toContain('https://example.com/doc')
   })
 
+  it('carries character spacing and width from a text style into the run', async () => {
+    const body =
+      '<text:p>plain <text:span text:style-name="Twide">wide</text:span> ' +
+      '<text:span text:style-name="Ttight">tight</text:span> tail</text:p>'
+    const named =
+      '<style:style style:name="Twide" style:family="text"><style:text-properties fo:letter-spacing="0.05cm" style:text-scale="150%"/></style:style>' +
+      '<style:style style:name="Ttight" style:family="text"><style:text-properties fo:letter-spacing="-0.02cm"/></style:style>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body), stylesXml(named)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    // ODF spells them fo:letter-spacing and style:text-scale; docx spells the
+    // same two as w:spacing (twips, signed) and w:w (percent)
+    expect(document).toContain('<w:spacing w:val="28"/>') // 0.05cm = 18000 EMU
+    expect(document).toContain('<w:spacing w:val="-11"/>') // -0.02cm = -7200 EMU
+    expect(document).toContain('<w:w w:val="150"/>')
+    expect(document).toContain('wide')
+    expect(document).toContain('tight')
+  })
+
   it('resolves the parent style chain and character properties from styles.xml', async () => {
     const body = '<text:p text:style-name="P1">styled</text:p>'
     const named =
@@ -123,6 +141,23 @@ describe('convertOdtToDocx', () => {
     expect(lines.every((value) => /^\d+$/.test(value))).toBe(true)
   })
 
+  it('keeps a paragraph with the next one and its lines together', async () => {
+    const body =
+      '<text:p text:style-name="Pkeep">intro</text:p>' +
+      '<text:p text:style-name="Pcancel">body</text:p>'
+    const automatic =
+      '<style:style style:name="Pkeep" style:family="paragraph"><style:paragraph-properties fo:keep-with-next="always" fo:keep-together="always"/></style:style>' +
+      // "auto" is ODF's default, but it still has to cancel an inherited "always"
+      '<style:style style:name="Pcancel" style:family="paragraph" style:parent-style-name="Pkeep"><style:paragraph-properties fo:keep-with-next="auto" fo:keep-together="auto"/></style:style>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body, automatic)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    expect(document).toContain('<w:keepNext/>')
+    expect(document).toContain('<w:keepLines/>')
+    // only the paragraph that asked for it carries either element
+    expect(document.match(/<w:keepNext\/>/g) ?? []).toHaveLength(1)
+    expect(document.match(/<w:keepLines\/>/g) ?? []).toHaveLength(1)
+  })
+
   it('imports lists with per-level bullet and number formats', async () => {
     const body =
       '<text:list text:style-name="L1"><text:list-item><text:p>first</text:p>' +
@@ -130,7 +165,7 @@ describe('convertOdtToDocx', () => {
       '</text:list-item><text:list-item><text:p>second</text:p></text:list-item></text:list>'
     const listStyle =
       '<text:list-style style:name="L1">' +
-      '<text:list-level-style-bullet text:level="1" style:bullet-char="•">' +
+      '<text:list-level-style-bullet text:level="1" style:bullet-char="â€¢">' +
       '<style:list-level-properties text:space-before="0.5cm" text:min-label-width="0.4cm"/></text:list-level-style-bullet>' +
       '<text:list-level-style-number text:level="2" style:num-format="1" style:num-suffix=".">' +
       '<style:list-level-properties text:space-before="1cm" text:min-label-width="0.4cm"/></text:list-level-style-number>' +
@@ -142,6 +177,52 @@ describe('convertOdtToDocx', () => {
     expect(numbering).toContain('w:numFmt w:val="bullet"')
     expect(numbering).toContain('w:numFmt w:val="decimal"')
     expect(numbering).toContain('w:lvlText w:val="%2."')
+  })
+
+  it('carries table:align into w:jc and leaves a margins table flush', async () => {
+    // ODF places a table with table:align; "margins" is the default full-width
+    // behaviour, while center/right have a w:jc of their own
+    const automatic =
+      '<style:style style:name="TC" style:family="table"><style:table-properties table:align="center"/></style:style>' +
+      '<style:style style:name="TR" style:family="table"><style:table-properties table:align="right"/></style:style>' +
+      '<style:style style:name="TM" style:family="table"><style:table-properties table:align="margins"/></style:style>'
+    const table = (style: string, text: string): string =>
+      `<table:table table:name="${text}" table:style-name="${style}"><table:table-column/>` +
+      `<table:table-row><table:table-cell><text:p>${text}</text:p></table:table-cell></table:table-row></table:table>`
+    const body = table('TC', 'centred') + table('TR', 'right') + table('TM', 'margin')
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body, automatic)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    // w:jc follows tblW, as CT_TblPrBase orders it
+    expect(document).toMatch(/<w:tblW[^>]*\/><w:jc w:val="center"\/><w:tblBorders>/)
+    expect(document).toMatch(/<w:tblW[^>]*\/><w:jc w:val="right"\/><w:tblBorders>/)
+    expect(document.match(/<w:jc /g) ?? []).toHaveLength(2)
+  })
+
+  it('carries a cell style style:vertical-align into w:vAlign', async () => {
+    const automatic =
+      '<style:style style:name="cm" style:family="table-cell"><style:table-cell-properties fo:background-color="#ffff99" style:vertical-align="middle"/></style:style>' +
+      '<style:style style:name="cb" style:family="table-cell"><style:table-cell-properties style:vertical-align="bottom"/></style:style>' +
+      '<style:style style:name="ct" style:family="table-cell"><style:table-cell-properties style:vertical-align="top"/></style:style>' +
+      // the fo: name is not what a table cell carries, so it must not be read
+      '<style:style style:name="cf" style:family="table-cell"><style:table-cell-properties fo:vertical-align="middle"/></style:style>'
+    const body =
+      '<table:table table:name="T"><table:table-column table:number-columns-repeated="4"/>' +
+      '<table:table-row>' +
+      '<table:table-cell table:style-name="cm"><text:p>middle</text:p></table:table-cell>' +
+      '<table:table-cell table:style-name="cb"><text:p>bottom</text:p></table:table-cell>' +
+      '<table:table-cell table:style-name="ct"><text:p>top</text:p></table:table-cell>' +
+      '<table:table-cell table:style-name="cf"><text:p>foreign</text:p></table:table-cell>' +
+      '</table:table-row></table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body, automatic)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    // middle is Word's "center"; bottom keeps its name; top is the default
+    expect(document).toContain('<w:vAlign w:val="center"/>')
+    expect(document).toContain('<w:vAlign w:val="bottom"/>')
+    expect(document.match(/<w:vAlign /g) ?? []).toHaveLength(2)
+    // vAlign follows shd in CT_TcPr
+    expect(document).toContain(
+      '<w:shd w:val="clear" w:color="auto" w:fill="FFFF99"/><w:vAlign w:val="center"/>',
+    )
   })
 
   it('imports a table with widths, spans and a cell fill', async () => {
@@ -164,6 +245,166 @@ describe('convertOdtToDocx', () => {
     )
   })
 
+  it('keeps every cell of a table that declares fewer columns than it paints', async () => {
+    // The column list is optional; the single-column fallback stopped the grid
+    // at one slot, so every cell after the first disappeared with no tally.
+    const body =
+      '<table:table table:name="T">' +
+      '<table:table-row>' +
+      '<table:table-cell><text:p>AAACELL</text:p></table:table-cell>' +
+      '<table:table-cell><text:p>BBB CELL</text:p></table:table-cell>' +
+      '<table:table-cell><text:p>CCC CELL</text:p></table:table-cell>' +
+      '</table:table-row>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    for (const text of ['AAACELL', 'BBB CELL', 'CCC CELL']) expect(document).toContain(text)
+    expect((document.match(/<w:gridCol /g) ?? []).length).toBe(3)
+    expect(result.dropped).toEqual([])
+  })
+
+  it('keeps a span that the declared column list cannot hold', async () => {
+    // The same narrowing also clamped a cell's colspan to the fallback's one
+    // column, so a merged cell came back unmerged.
+    const body =
+      '<table:table table:name="T">' +
+      '<table:table-row><table:table-cell table:number-columns-spanned="3"><text:p>wide</text:p></table:table-cell></table:table-row>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    expect(document).toContain('<w:gridSpan w:val="3"/>')
+    expect((document.match(/<w:gridCol /g) ?? []).length).toBe(3)
+  })
+
+  it('does not widen a declared grid for a fully merged first row', async () => {
+    // LibreOffice's shape for a 3-column table whose first row is merged: the
+    // anchored cell plus one covered placeholder per merged-in column. The span
+    // does not add grid positions of its own â€” the placeholders are its slots.
+    const body =
+      '<table:table table:name="T">' +
+      '<table:table-column table:number-columns-repeated="3"/>' +
+      '<table:table-row>' +
+      '<table:table-cell table:number-columns-spanned="3"><text:p>merged</text:p></table:table-cell>' +
+      '<table:covered-table-cell/><table:covered-table-cell/>' +
+      '</table:table-row>' +
+      '<table:table-row>' +
+      '<table:table-cell><text:p>cell x</text:p></table:table-cell>' +
+      '<table:table-cell><text:p>cell y</text:p></table:table-cell>' +
+      '<table:table-cell><text:p>cell z</text:p></table:table-cell>' +
+      '</table:table-row>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    expect((document.match(/<w:gridCol /g) ?? []).length).toBe(3)
+    expect(document).toContain('<w:gridSpan w:val="3"/>')
+    for (const text of ['merged', 'cell x', 'cell y', 'cell z']) expect(document).toContain(text)
+  })
+
+  it('does not widen a declared grid for a cell merging two of its columns', async () => {
+    const body =
+      '<table:table table:name="T">' +
+      '<table:table-column table:number-columns-repeated="3"/>' +
+      '<table:table-row>' +
+      '<table:table-cell table:number-columns-spanned="2"><text:p>pair</text:p></table:table-cell>' +
+      '<table:covered-table-cell/>' +
+      '<table:table-cell><text:p>side</text:p></table:table-cell>' +
+      '</table:table-row>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    expect((document.match(/<w:gridCol /g) ?? []).length).toBe(3)
+    expect(document).toContain('<w:gridSpan w:val="2"/>')
+    expect(document).toContain('pair')
+    expect(document).toContain('side')
+  })
+
+  it('counts a vertical merge placeholder as the position it covers', async () => {
+    // The second row's covered cell stands for the slot under the row span; it
+    // must not shift that row's own cell into a fourth column.
+    const body =
+      '<table:table table:name="T">' +
+      '<table:table-column table:number-columns-repeated="2"/>' +
+      '<table:table-row>' +
+      '<table:table-cell table:number-rows-spanned="2"><text:p>tall</text:p></table:table-cell>' +
+      '<table:table-cell><text:p>top right</text:p></table:table-cell>' +
+      '</table:table-row>' +
+      '<table:table-row>' +
+      '<table:covered-table-cell/>' +
+      '<table:table-cell><text:p>bottom right</text:p></table:table-cell>' +
+      '</table:table-row>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    expect((document.match(/<w:gridCol /g) ?? []).length).toBe(2)
+    expect(document).toContain('bottom right')
+  })
+
+  it('repeats a row table:number-rows-repeated asks for', async () => {
+    const body =
+      '<table:table table:name="T">' +
+      '<table:table-column/>' +
+      '<table:table-row table:number-rows-repeated="3"><table:table-cell><text:p>once</text:p></table:table-cell></table:table-row>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    // the attribute is shorthand for three copies of the row, not one row
+    expect(document.match(/<w:tr>/g) ?? []).toHaveLength(3)
+    expect(document.match(/once/g) ?? []).toHaveLength(3)
+    // nothing was lost, so nothing is reported as dropped
+    expect(result.dropped).toEqual([])
+  })
+
+  it('bounds the rows a table repeats, not only one row element', async () => {
+    // the per-element cap alone still multiplies: 50 elements each claiming
+    // 1048576 copies over 64 columns was 51,200 rows / 3.3M cells / 380 MB
+    const row =
+      '<table:table-row table:number-rows-repeated="1048576">' +
+      '<table:table-cell table:number-columns-repeated="64"><text:p>f</text:p></table:table-cell>' +
+      '</table:table-row>'
+    const body =
+      '<table:table table:name="T">' +
+      '<table:table-column table:number-columns-repeated="64"/>' +
+      row.repeat(50) +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    const rows = (document.match(/<w:tr>/g) ?? []).length
+    // 64 columns divide the 65,536-slot ceiling into 1024 repeat rows; every row
+    // element keeps its first copy and the repeats share that one table budget
+    expect(rows).toBeLessThanOrEqual(50 + 1024)
+    expect(rows).toBeGreaterThan(1024)
+    expect(result.dropped).toEqual([{ what: 'repeated-table-rows', count: 50 * 1048576 - rows }])
+  })
+
+  it('spends the repeat budget across the whole table, not per row element', async () => {
+    // one narrow column: the slot ceiling does not bind, the 4096-row count does
+    const row =
+      '<table:table-row table:number-rows-repeated="1048576">' +
+      '<table:table-cell><text:p>f</text:p></table:table-cell></table:table-row>'
+    const body =
+      '<table:table table:name="T"><table:table-column/>' + row.repeat(6) + '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    const rows = (document.match(/<w:tr>/g) ?? []).length
+    expect(rows).toBeLessThanOrEqual(6 + 4096)
+    expect(rows).toBeGreaterThan(1024)
+    expect(result.dropped).toEqual([{ what: 'repeated-table-rows', count: 6 * 1048576 - rows }])
+  })
+
+  it('bounds a row repeat like the column reader does', async () => {
+    const body =
+      '<table:table table:name="T">' +
+      '<table:table-column/>' +
+      '<table:table-row table:number-rows-repeated="100000"><table:table-cell><text:p>filler</text:p></table:table-cell></table:table-row>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    // readColumns caps a repeat at 1024; the row reader uses the same clamp
+    expect(document.match(/<w:tr>/g) ?? []).toHaveLength(1024)
+    // and the copies the clamp and the budget cut are reported, not lost silently
+    expect(result.dropped).toEqual([{ what: 'repeated-table-rows', count: 100000 - 1024 }])
+  })
+
   it('bounds a row span to the rows that exist', async () => {
     // table:number-rows-spanned is producer-controlled: an unclamped 200000
     // allocated that many empty rows, and Infinity never returned.
@@ -179,11 +420,46 @@ describe('convertOdtToDocx', () => {
     expect(document).toContain('<w:vMerge/>')
   })
 
+  it('marks table:table-header-rows so Word repeats the heading on each page', async () => {
+    // ODF splits the two row containers: header-rows repeat at the top of a
+    // page, rows do not. readRows flattens them, so the distinction has to
+    // ride along as w:tblHeader or the heading scrolls away on page two.
+    const body =
+      '<table:table table:name="T"><table:table-column/>' +
+      '<table:table-header-rows>' +
+      '<table:table-row><table:table-cell><text:p>head one</text:p></table:table-cell></table:table-row>' +
+      '<table:table-row><table:table-cell><text:p>head two</text:p></table:table-cell></table:table-row>' +
+      '</table:table-header-rows>' +
+      '<table:table-rows>' +
+      '<table:table-row><table:table-cell><text:p>body</text:p></table:table-cell></table:table-row>' +
+      '</table:table-rows>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    const rows = [...document.matchAll(/<w:tr>([\s\S]*?)<\/w:tr>/g)].map((match) => match[1])
+    expect(rows).toHaveLength(3)
+    // both header rows repeat; the ordinary row does not
+    expect(rows.map((row) => row.includes('<w:tblHeader/>'))).toEqual([true, true, false])
+    // w:trPr is the row's first child, so the marker precedes the first cell
+    expect(rows[0].startsWith('<w:trPr><w:tblHeader/></w:trPr><w:tc>')).toBe(true)
+  })
+
+  it('does not mark a heading when the table keeps its rows in one container', async () => {
+    const body =
+      '<table:table table:name="T"><table:table-column/>' +
+      '<table:table-row><table:table-cell><text:p>only</text:p></table:table-cell></table:table-row>' +
+      '</table:table>'
+    const result = await convertOdtToDocx(await buildOdt(contentXml(body)))
+    const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
+    expect(document).not.toContain('w:tblHeader')
+    expect(document).toContain('<w:tr><w:tc>')
+  })
+
   it('carries the page geometry into the section properties', async () => {
     const body = '<text:p>page</text:p>'
     const result = await convertOdtToDocx(await buildOdt(contentXml(body), stylesXml('', PAGE_A4)))
     const document = (await readDocxEntry(result.docx, 'word/document.xml')) ?? ''
-    // 21cm → 11906 twips, 29.7cm → 16838 twips, 2cm → 1134
+    // 21cm â†’ 11906 twips, 29.7cm â†’ 16838 twips, 2cm â†’ 1134
     expect(document).toContain('w:pgSz w:w="11906" w:h="16838"')
     expect(document).toContain('w:pgMar w:top="1134"')
   })

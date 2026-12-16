@@ -2912,6 +2912,47 @@ th[data-rev-fmt] {
   content: '\2193';
 }
 
+/* non-breaking space mark (genspark-ai/genoffice#2809): Word's ° over the
+   character (formatting-marks.ts decorates it only while marks are on), out of
+   flow so the space keeps its width */
+.show-marks .doc-page .doc-fmt-nbsp {
+  position: relative;
+}
+
+.show-marks .doc-page .doc-fmt-nbsp::after {
+  content: '\00B0';
+  position: absolute;
+  left: 50%;
+  top: 0;
+  transform: translateX(-50%);
+  color: var(--docs-paper-mark);
+  opacity: 0.55;
+  font-size: 0.85em;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* tab mark (genspark-ai/genoffice#2809): Word's arrow at the start of each tab's
+   gap. Drawn over the gap, out of flow, so the tab keeps its advance and the
+   line its height; ::before belongs to the tab's leader and wrap break. */
+.show-marks .doc-page .doc-tab {
+  position: relative;
+}
+
+.show-marks .doc-page .doc-tab::after {
+  content: '\2192';
+  position: absolute;
+  left: 0;
+  top: 0;
+  color: var(--docs-paper-mark);
+  opacity: 0.55;
+  font-size: 0.85em;
+  text-indent: 0;
+  white-space: pre;
+  pointer-events: none;
+  user-select: none;
+}
+
 .doc-fmt-chip {
   display: inline-flex;
   align-items: center;
@@ -12510,6 +12551,12 @@ body.docs-crop-active
     visibility: hidden !important;
   }
 
+  /* the tab and non-breaking space marks are out of flow, so they can go entirely */
+  .doc-fmt-nbsp::after,
+  .doc-tab::after {
+    display: none !important;
+  }
+
   /* content-control chrome: Word prints the content only, no box or alias tag */
   .has-sdt {
     outline: none !important;
@@ -12822,6 +12869,39 @@ body.docs-crop-active
   margin-left: 130px;
 }
 
+/* Structural headings: a document without heading styles still shows its
+   sections through bold or all-caps lines and section numbers. The outline
+   view keeps those paragraphs visible and at their inferred depth, faded so
+   they read as a guess rather than a style in the file. */
+.view-outline .doc-page > .inferred-heading {
+  display: block;
+}
+
+.view-outline .doc-page .inferred-heading {
+  position: relative;
+  padding-left: 22px;
+  opacity: 0.62;
+}
+
+.view-outline .doc-page .inferred-heading.inferred-h1 {
+  margin-left: 0;
+}
+.view-outline .doc-page .inferred-heading.inferred-h2 {
+  margin-left: 26px;
+}
+.view-outline .doc-page .inferred-heading.inferred-h3 {
+  margin-left: 52px;
+}
+.view-outline .doc-page .inferred-heading.inferred-h4 {
+  margin-left: 78px;
+}
+.view-outline .doc-page .inferred-heading.inferred-h5 {
+  margin-left: 104px;
+}
+.view-outline .doc-page .inferred-heading.inferred-h6 {
+  margin-left: 130px;
+}
+
 /* Word outline view marks each heading with a collapse handle. The glyph is a
    real DOM widget (editor/outline-view.ts) — the old ::before had no click
    target — positioned into the indent gutter the heading padding reserves. */
@@ -12921,6 +13001,13 @@ body.docs-crop-active
   font-style: inherit !important;
 }
 
+/* an inferred heading is a guess read from the paragraph's shape, not a style
+   in the file: it takes the same look, faded so the guess stays
+   distinguishable from a real style */
+.view-story .doc-page .story-heading-inferred {
+  opacity: 0.62;
+}
+
 /* the run's own formatting: the docTextStyle mark carries the font, the size,
    the colour, the highlight and the spacing. The bold, italic, underline and
    strike marks are separate elements, so they stay. */
@@ -12969,6 +13056,10 @@ body.docs-crop-active
   white-space: pre;
   user-select: none;
   pointer-events: none;
+}
+
+.view-story .story-marker-inferred {
+  opacity: 0.62;
 }
 
 /* the list's own marker moves into the gutter, unchanged: a numbered list
